@@ -1,11 +1,14 @@
 package com.example.nfccard
 
 import android.app.Activity
+import android.nfc.FormatException
+import android.nfc.NdefMessage
 import android.nfc.NfcAdapter
 import android.nfc.Tag
-import android.nfc.tech.IsoDep
+import android.nfc.tech.*
 import android.os.Bundle
 import android.view.Gravity
+import android.widget.ScrollView
 import android.widget.TextView
 
 class MainActivity : Activity(), NfcAdapter.ReaderCallback {
@@ -13,15 +16,22 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     private lateinit var out: TextView
     private var nfc: NfcAdapter? = null
 
+    // مفاتيح Mifare الافتراضية الشائعة (معروفة وعلنية، مش اختراق)
+    private val knownKeys = listOf(
+        "FFFFFFFFFFFF", "A0A1A2A3A4A5", "D3F7D3F7D3F7",
+        "000000000000", "B0B1B2B3B4B5", "4D3A99C351DD",
+        "1A982C7E459A", "AABBCCDDEEFF", "714C5C886E97"
+    ).map { s -> ByteArray(6) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() } }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         out = TextView(this).apply {
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
-            text = "قرّب كارتك من ضهر الموبايل"
+            textSize = 15f
+            gravity = Gravity.START
+            setPadding(32, 48, 32, 48)
+            text = "قرّب أي تاج أو كارت من ضهر الموبايل"
         }
-        setContentView(out)
+        setContentView(ScrollView(this).apply { addView(out) })
         nfc = NfcAdapter.getDefaultAdapter(this)
         if (nfc == null) out.text = "الموبايل مفيهوش NFC"
         else if (nfc?.isEnabled == false) out.text = "فعّل NFC من الإعدادات"
@@ -32,7 +42,10 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
         nfc?.enableReaderMode(
             this, this,
             NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
-                NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null
+                NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V or
+                NfcAdapter.FLAG_READER_NFC_BARCODE or
+                NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK,
+            null
         )
     }
 
@@ -42,97 +55,112 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
     }
 
     override fun onTagDiscovered(tag: Tag) {
-        val result = try { readCard(tag) } catch (e: Exception) { "خطأ: ${e.message}" }
-        runOnUiThread { out.text = result }
+        val sb = StringBuilder()
+        try {
+            dumpTag(tag, sb)
+        } catch (e: Exception) {
+            sb.append("\nخطأ: ${e.message}")
+        }
+        runOnUiThread { out.text = sb.toString() }
     }
 
-    private fun readCard(tag: Tag): String {
-        val iso = IsoDep.get(tag) ?: return "ده مش كارت ISO-DEP"
-        iso.connect()
-        iso.timeout = 5000
-        try {
-            // 1) SELECT PPSE
-            val ppse = "2PAY.SYS.DDF01".toByteArray()
-            val r1 = iso.transceive(apdu(0x00, 0xA4, 0x04, 0x00, ppse))
-            val aids = mutableListOf<ByteArray>()
-            collect(r1, 0x4F, aids)
-            if (aids.isEmpty()) return "مفيش AID في الكارت"
+    private fun hex(b: ByteArray) = b.joinToString(" ") { "%02X".format(it) }
+    private fun hexNoSpace(b: ByteArray) = b.joinToString("") { "%02X".format(it) }
 
-            for (aid in aids) {
-                // 2) SELECT AID
-                val r2 = iso.transceive(apdu(0x00, 0xA4, 0x04, 0x00, aid))
-                if (!ok(r2)) continue
-                // 3) GET PROCESSING OPTIONS (بدون PDOL)
-                iso.transceive(apdu(0x80, 0xA8, 0x00, 0x00, byteArrayOf(0x83.toByte(), 0x00)))
+    private fun dumpTag(tag: Tag, sb: StringBuilder) {
+        sb.append("UID: ${hex(tag.id)}\n")
+        sb.append("التكنولوجيا: ${tag.techList.joinToString(", ") { it.substringAfterLast('.') }}\n")
+        sb.append("---------------------------\n")
 
-                var pan: String? = null
-                var exp: String? = null
-                // 4) READ RECORD لكل SFI/record
-                for (sfi in 1..10) for (rec in 1..10) {
-                    val r = iso.transceive(
-                        byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), ((sfi shl 3) or 4).toByte(), 0x00)
-                    )
-                    if (!ok(r)) continue
-                    val l = mutableListOf<ByteArray>()
-                    collect(r, 0x5A, l)
-                    if (l.isNotEmpty() && pan == null) pan = hex(l[0]).trimEnd('F')
-                    val e = mutableListOf<ByteArray>()
-                    collect(r, 0x5F24, e)
-                    if (e.isNotEmpty() && exp == null) {
-                        val h = hex(e[0]); exp = "${h.substring(2, 4)}/${h.substring(0, 2)}"
+        // 1) حاول NDEF أولًا (تاجات عادية: NTAG, Ultralight, أكواد روابط..)
+        val ndef = Ndef.get(tag)
+        if (ndef != null) {
+            try {
+                ndef.connect()
+                sb.append("نوع NDEF: ${ndef.type}\n")
+                sb.append("الحجم: ${ndef.maxSize} بايت\n")
+                val msg: NdefMessage? = ndef.cachedNdefMessage ?: ndef.ndefMessage
+                if (msg != null) {
+                    for (r in msg.records) {
+                        sb.append("  سجل: ${r.tnf}/${String(r.type)} -> ${tryText(r.payload)}\n")
                     }
-                    val t2 = mutableListOf<ByteArray>()
-                    collect(r, 0x57, t2)
-                    if (t2.isNotEmpty() && pan == null) {
-                        val h = hex(t2[0]); pan = h.substringBefore('D')
-                        if (exp == null && h.contains('D')) {
-                            val d = h.substringAfter('D'); exp = "${d.substring(2, 4)}/${d.substring(0, 2)}"
+                } else sb.append("  لا توجد رسالة NDEF\n")
+                ndef.close()
+            } catch (e: Exception) { sb.append("NDEF: فشلت القراءة (${e.message})\n") }
+        }
+
+        // 2) Mifare Ultralight / NTAG (صفحات 4 بايت)
+        val ultra = MifareUltralight.get(tag)
+        if (ultra != null) {
+            try {
+                ultra.connect()
+                sb.append("\nMifare Ultralight / NTAG - الصفحات:\n")
+                for (p in 0 until 16) {
+                    try {
+                        val pages = ultra.readPages(p)
+                        sb.append("  ص$p: ${hex(pages)}\n")
+                    } catch (e: Exception) { break }
+                }
+                ultra.close()
+            } catch (e: Exception) { sb.append("Ultralight: فشلت القراءة\n") }
+        }
+
+        // 3) Mifare Classic (معظم كروت العدادات والدخول والمواصلات)
+        val classic = MifareClassic.get(tag)
+        if (classic != null) {
+            try {
+                classic.connect()
+                sb.append("\nMifare Classic - الحجم: ${classic.size} بايت, القطاعات: ${classic.sectorCount}\n")
+                var opened = 0
+                for (sector in 0 until classic.sectorCount) {
+                    var authed = false
+                    for (key in knownKeys) {
+                        if (classic.authenticateSectorWithKeyA(sector, key) ||
+                            classic.authenticateSectorWithKeyB(sector, key)) {
+                            authed = true; opened++
+                            break
                         }
                     }
+                    if (!authed) {
+                        sb.append("  قطاع $sector: مقفول (المفتاح مش من المفاتيح الشائعة)\n")
+                        continue
+                    }
+                    val first = classic.sectorToBlock(sector)
+                    val blocks = classic.getBlockCountInSector(sector)
+                    for (i in 0 until blocks) {
+                        val block = classic.readBlock(first + i)
+                        sb.append("  قطاع $sector بلوك ${first + i}: ${hex(block)}\n")
+                    }
                 }
-                if (pan != null) {
-                    val spaced = pan.chunked(4).joinToString(" ")
-                    return "رقم الكارت:\n$spaced\n\nالانتهاء: ${exp ?: "غير متاح"}"
-                }
-            }
-            return "الكارت ما رجّعش بيانات (ممكن البنك مخفيها)"
-        } finally {
-            iso.close()
+                sb.append("تم فتح $opened من ${classic.sectorCount} قطاع بالمفاتيح الشائعة\n")
+                classic.close()
+            } catch (e: Exception) { sb.append("Mifare Classic: فشلت القراءة (${e.message})\n") }
+        }
+
+        // 4) ISO-DEP (كروت EMV بنكية أو هوية ذكية)
+        val iso = IsoDep.get(tag)
+        if (iso != null && ndef == null && classic == null && ultra == null) {
+            try {
+                iso.connect()
+                iso.timeout = 3000
+                val ats = iso.historicalBytes ?: iso.hiLayerResponse
+                if (ats != null) sb.append("\nISO-DEP ATS/Historical: ${hex(ats)}\n")
+                sb.append("ده غالبًا كارت EMV (بنكي) أو هوية - استخدم القارئ المخصص للكروت البنكية\n")
+                iso.close()
+            } catch (e: Exception) { sb.append("ISO-DEP: فشلت القراءة\n") }
+        }
+
+        if (ndef == null && ultra == null && classic == null && iso == null) {
+            sb.append("\nنوع التاج ده مش مدعوم بالكود الحالي\n")
         }
     }
 
-    private fun apdu(cla: Int, ins: Int, p1: Int, p2: Int, data: ByteArray) =
-        byteArrayOf(cla.toByte(), ins.toByte(), p1.toByte(), p2.toByte(), data.size.toByte()) + data + byteArrayOf(0x00)
-
-    private fun ok(r: ByteArray) =
-        r.size >= 2 && r[r.size - 2] == 0x90.toByte() && r[r.size - 1] == 0x00.toByte()
-
-    private fun hex(b: ByteArray) = b.joinToString("") { "%02X".format(it) }
-
-    /** TLV parser متداخل: بيجمع قيم التاج المطلوب */
-    private fun collect(data: ByteArray, wanted: Int, out: MutableList<ByteArray>) {
-        parse(data, 0, data.size, wanted, out)
-    }
-
-    private fun parse(d: ByteArray, start: Int, end: Int, wanted: Int, out: MutableList<ByteArray>) {
-        var i = start
-        while (i < end) {
-            var tag = d[i].toInt() and 0xFF
-            val constructed = (tag and 0x20) != 0
-            i++
-            if ((tag and 0x1F) == 0x1F) {
-                do { tag = (tag shl 8) or (d[i].toInt() and 0xFF); i++ } while ((d[i - 1].toInt() and 0x80) != 0)
-            }
-            if (i >= end) return
-            var len = d[i].toInt() and 0xFF; i++
-            if (len and 0x80 != 0) {
-                val n = len and 0x7F; len = 0
-                repeat(n) { len = (len shl 8) or (d[i].toInt() and 0xFF); i++ }
-            }
-            if (i + len > end) return
-            if (tag == wanted) out.add(d.copyOfRange(i, i + len))
-            else if (constructed) parse(d, i, i + len, wanted, out)
-            i += len
+    private fun tryText(payload: ByteArray): String {
+        return try {
+            val langLen = payload[0].toInt() and 0x3F
+            String(payload, 1 + langLen, payload.size - 1 - langLen, Charsets.UTF_8)
+        } catch (e: Exception) {
+            hex(payload)
         }
     }
 }
