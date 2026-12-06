@@ -137,7 +137,7 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
             } catch (e: Exception) { sb.append("Mifare Classic: فشلت القراءة (${e.message})\n") }
         }
 
-        // 4) ISO-DEP (كروت EMV بنكية أو هوية ذكية)
+        // 4) ISO-DEP (كروت EMV بنكية، أو هوية، أو كروت خاصة زي بعض عدادات الكهرباء)
         val iso = IsoDep.get(tag)
         if (iso != null && ndef == null && classic == null && ultra == null) {
             try {
@@ -145,9 +145,49 @@ class MainActivity : Activity(), NfcAdapter.ReaderCallback {
                 iso.timeout = 3000
                 val ats = iso.historicalBytes ?: iso.hiLayerResponse
                 if (ats != null) sb.append("\nISO-DEP ATS/Historical: ${hex(ats)}\n")
-                sb.append("ده غالبًا كارت EMV (بنكي) أو هوية - استخدم القارئ المخصص للكروت البنكية\n")
+
+                // أ) SELECT بدون اسم تطبيق (MF - أول ملف افتراضي)
+                sb.append("\n-- محاولة SELECT MF (بدون AID) --\n")
+                try {
+                    val r = iso.transceive(byteArrayOf(0x00, 0xA4.toByte(), 0x00, 0x0C, 0x00))
+                    sb.append("الرد: ${hex(r)}\n")
+                } catch (e: Exception) { sb.append("فشل: ${e.message}\n") }
+
+                // ب) PPSE قياسي EMV، لو اتقبل فده كارت بنكي فعلاً
+                sb.append("\n-- محاولة SELECT PPSE (EMV) --\n")
+                try {
+                    val ppse = "2PAY.SYS.DDF01".toByteArray()
+                    val r = iso.transceive(
+                        byteArrayOf(0x00, 0xA4.toByte(), 0x04, 0x00, ppse.size.toByte()) + ppse + byteArrayOf(0x00)
+                    )
+                    sb.append("الرد: ${hex(r)}\n")
+                    if (r.size >= 2 && r[r.size - 2] == 0x90.toByte() && r[r.size - 1] == 0x00.toByte()) {
+                        sb.append("نجح! ده فعلاً كارت EMV بنكي.\n")
+                    }
+                } catch (e: Exception) { sb.append("فشل: ${e.message}\n") }
+
+                // ج) محاولة قراءة ملفات EF عامة بأرقام شائعة (SFI 1..5)، من غير auth
+                sb.append("\n-- محاولة READ RECORD على SFI عامة (1-5) --\n")
+                var anyRead = false
+                for (sfi in 1..5) {
+                    for (rec in 1..4) {
+                        try {
+                            val p2 = ((sfi shl 3) or 4)
+                            val r = iso.transceive(
+                                byteArrayOf(0x00, 0xB2.toByte(), rec.toByte(), p2.toByte(), 0x00)
+                            )
+                            if (r.size >= 2 && r[r.size - 2] == 0x90.toByte() && r[r.size - 1] == 0x00.toByte()) {
+                                sb.append("SFI $sfi سجل $rec: ${hex(r)}\n")
+                                anyRead = true
+                            }
+                        } catch (e: Exception) { /* تجاهل */ }
+                    }
+                }
+                if (!anyRead) sb.append("لا يوجد ملف قابل للقراءة من غير مصادقة\n")
+
+                sb.append("\nملحوظة: لو كل المحاولات فشلت، الكارت محتاج AID خاص بالشركة المصنّعة مش معروف للعامة\n")
                 iso.close()
-            } catch (e: Exception) { sb.append("ISO-DEP: فشلت القراءة\n") }
+            } catch (e: Exception) { sb.append("ISO-DEP: فشلت القراءة (${e.message})\n") }
         }
 
         if (ndef == null && ultra == null && classic == null && iso == null) {
